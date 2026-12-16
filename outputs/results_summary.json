@@ -1,4 +1,41 @@
 {
+  "leaders_by_metric": {
+    "000300": {
+      "MAE_vol": "GJR-GARCH",
+      "RMSE_vol": "GARCH",
+      "MAE_var": "EGARCH",
+      "RMSE_var": "GARCH",
+      "QLIKE": "GARCH"
+    },
+    "000852": {
+      "MAE_vol": "GJR-GARCH",
+      "RMSE_vol": "GJR-GARCH",
+      "MAE_var": "EGARCH",
+      "RMSE_var": "GARCH",
+      "QLIKE": "GARCH"
+    },
+    "000905": {
+      "MAE_vol": "GJR-GARCH",
+      "RMSE_vol": "GJR-GARCH",
+      "MAE_var": "EGARCH",
+      "RMSE_var": "GARCH",
+      "QLIKE": "GARCH"
+    },
+    "399006": {
+      "MAE_vol": "EGARCH",
+      "RMSE_vol": "EGARCH",
+      "MAE_var": "EGARCH",
+      "RMSE_var": "GARCH",
+      "QLIKE": "GARCH"
+    },
+    "Pooled": {
+      "MAE_vol": "GJR-GARCH",
+      "RMSE_vol": "EGARCH",
+      "MAE_var": "EGARCH",
+      "RMSE_var": "GARCH",
+      "QLIKE": "GARCH"
+    }
+  },
   "n_returns": 2430,
   "n_train": 1944,
   "n_test": 486,
@@ -48,7 +85,7 @@
       "best_by_RMSE_var": "GARCH",
       "dist": "t",
       "RMSE_var": 4.29269097406235,
-      "QLIKE": 1.423169272269075
+      "QLIKE": 1.4231692722690747
     },
     "399006": {
       "best_by_RMSE_var": "GARCH",

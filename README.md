@@ -34,7 +34,7 @@ python -m pip install -r requirements.txt
 - 对齐：四只指数交易日取交集（2431 个交易日完全一致）
 - 缺失/停牌：原始数据无缺失收盘、无重复日期、无零成交量；指数无停牌
 - 异常值：保留（2015 股灾、2020-02-03、2024-09/10 行情均保留）；
-  稳健性中仅用 5 日滚动平方收益代理，不做缩尾或删除
+  主结果不做缩尾或删除，另检验排除 2024 年 9–10 月评分日期的影响
 
 原始文件：`data/raw/<code>.csv`；处理后：
 `data/processed/prices_wide.csv`、`returns_wide.csv`、`metadata.json`。
@@ -66,16 +66,17 @@ r_t = 100 * [ln(P_t) - ln(P_{t-1})]
 │  └─ processed/               # 对齐后的价格、收益率、元数据
 ├─ src/
 │  ├─ config.py                # 路径、样本、模型网格等配置
+│  ├─ evaluation.py            # 预测对齐、每日损失、DM、MZ、MCS
 │  └─ plots.py                 # 统一绘图样式
 ├─ scripts/
 │  ├─ 01_download.py           # 下载 + 清洗 + 对齐 + 收益率
 │  ├─ 02_descriptives.py       # 描述统计、ADF、LB、ARCH-LM、ACF/PACF
 │  ├─ 03_arma.py               # ARMA 6x6 定阶、诊断、滚动预测
 │  ├─ 04_garch.py              # GARCH/EGARCH/GJR × normal/t、滚动预测
-│  ├─ 05_evaluate.py           # MAE/RMSE/QLIKE、DM、图表、汇总
+│  ├─ 05_evaluate.py           # MAE/RMSE/QLIKE、DM、MZ、MCS、图表
 │  └─ 06_stage_report.py       # 从表格自动生成 STAGE_REPORT.md
 ├─ outputs/
-│  ├─ tables/                  # table00–table13（csv + md）
+│  ├─ tables/                  # table00–table16（csv + md）
 │  ├─ figures/                 # fig01–fig06
 │  ├─ forecasts/               # arma_forecasts.csv, garch_forecasts.csv
 │  ├─ logs/                    # 运行日志
@@ -105,7 +106,7 @@ python scripts/06_stage_report.py
 ```
 
 预计运行时间（单机、单线程）：下载约 1.5 分钟；描述统计约 10 秒；
-ARMA 定阶 + 滚动约 20–30 分钟；GARCH 族约 10–15 分钟；评价约 5 秒。
+ARMA 定阶 + 滚动约 20–30 分钟；GARCH 族约 10–15 分钟；评价含 10,000 次区块自助抽样。
 实际时间取决于 CPU 与网络。
 
 ## 6. 输出文件与预期结构
@@ -126,8 +127,11 @@ ARMA 定阶 + 滚动约 20–30 分钟；GARCH 族约 10–15 分钟；评价约
 | `table09_garch_params.csv` | GARCH 族参数、标准误、t、p、显著性 |
 | `table10_garch_diagnostics.csv` | 标准化残差 LB、平方 LB、ARCH-LM |
 | `table11_return_forecast_eval.csv` | 收益率预测 MAE/RMSE/MSE（分指数与 Pooled） |
-| `table12_vol_forecast_eval.csv` | 方差/波动率预测 MAE/RMSE/QLIKE（r²、5 日代理） |
-| `table13_dm_tests.csv` | 收益率与波动率预测的 Diebold-Mariano 检验 |
+| `table12_vol_forecast_eval.csv` | σ 对绝对收益、h 对平方收益的 MAE、RMSE 与排名，另列方差 QLIKE |
+| `table13_dm_tests.csv` | 收益率、波动率和方差的 DM 检验与 Holm 校正 |
+| `table14_mz_calibration.csv` | 分指数的 Mincer–Zarnowitz 回归与联合检验 |
+| `table15_model_confidence_set.csv` | 90% 和 95% 模型置信集及区块长度敏感性 |
+| `table16_event_sensitivity.csv` | 极端行情对方差 RMSE 和平方误差总和的影响 |
 
 ### 图形
 
@@ -135,8 +139,8 @@ ARMA 定阶 + 滚动约 20–30 分钟；GARCH 族约 10–15 分钟；评价约
 - `fig02_returns.png`：四指数日对数收益率
 - `fig03_acf_pacf_<code>.png`：收益率/平方收益率 ACF、PACF
 - `fig04_return_forecasts.png`：测试集实际收益率 vs ARMA/零预测
-- `fig05_volatility_forecasts.png`：测试集 |r|、5 日实现波动 vs GARCH 族 σ̂
-- `fig06_volatility_rmse.png`：GARCH 族方差预测 RMSE 柱状图
+- `fig05_volatility_forecasts.png`：测试集绝对收益与 GARCH 族 σ̂
+- `fig06_volatility_rmse.png`：波动率和方差 RMSE 分面比较
 
 ### 预测明细
 
@@ -159,9 +163,36 @@ ARMA 定阶 + 滚动约 20–30 分钟；GARCH 族约 10–15 分钟；评价约
   AIC 用于最终一步预测模型（BIC 作为稳健性/简洁性对照，若不一致在报告中说明）。
 - GARCH 族：GARCH(1,1)、GJR-GARCH(1,1)、EGARCH(1,1) × normal/t，
   常数均值；按 AIC/BIC 与残差诊断比较；样本外用 BIC 选定的分布。
-- 波动率代理：主指标 `r_t^2`；稳健性 `r2_5(t)=mean(r_{t-4..t}^2)`；
-  另报告 σ̂ 对 |r_t| 的 MAE/RMSE。r² 作为代理噪声很大，结论需谨慎。
-- DM 检验：Newey-West HAC（lag=5），仅作辅助，不替代 MAE/RMSE 主表。
+
+### D 部分复现
+
+已有仓库中的预测和训练表格时，可从项目根目录直接运行，无需再次下载行情或拟合模型。
+
+```bash
+python scripts/05_evaluate.py
+python scripts/06_stage_report.py
+python -m unittest discover -s tests -v
+```
+
+- 逐个核对日期、实际收益、历史样本量、GARCH 拟合状态以及 σ² = h。
+  如果出现缺行、重复、回退或未收敛预测，先检查预测文件并重新拟合对应模型。
+- 收益率、波动率、方差分别使用 r、|r|、r² 评分。绝对收益通常低估条件标准差，
+  平方收益的条件期望还含均值的平方。两者都是日频代理。
+  已移除后向五日均值评分，其中四天在预测时已知。表 12 的历史方差行同时报告其平方根的波动率误差。
+- QLIKE 使用 r²/h − log(r²/h) − 1。r 为零时保留 log(h)，
+  省去仅依赖观测值的常数以保留配对损失差。合并 RMSE 先平均所有平方误差再开方。
+- DM 用模型 1 减模型 2 的逐日损失差。负数表示模型 1 平均损失较小。
+  表中 abs、sq 对应 MAE、RMSE 的损失函数。双侧 Newey–West HAC 使用 Bartlett 权重、
+  分母 n 和 5 阶滞后，另报 10、20 阶。常数损失差的统计量留空。嵌套模型的渐近结果仅供参考。
+- Holm 分四组校正。original 为原始 72 项分指数收益率和方差比较，volatility 和 QLIKE
+  分别为新增的分指数检验，pooled 为所有合并检验。合并 DM 和 MCS 先对同日四个指数的损失等权平均，
+  按 486 个交易日推断，避免把同日指数当成独立样本。
+- MZ 按指数回归实际值对预测值，使用 HAC(5) 联合检验截距为 0 且斜率为 1。
+  恒定预测仅检验平均误差为零。绝对收益不是条件标准差的无偏代理，因此不对 σ 作 MZ 校准检验。
+- MCS 使用 arch.bootstrap.MCS 的极差统计量和 10,000 次平稳区块自助抽样，
+  固定种子 20241120，主区块平均长 10 日，另报 5、20 日。入选表示无法排除，不能证明模型等效。
+- 表 16 仅在评分时排除 2024 年 9 月和 10 月，保持历史信息和预测不变。
+  主要结果仍使用完整测试期。
 
 ## 8. 复现注意事项
 

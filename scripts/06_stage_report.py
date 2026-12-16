@@ -58,25 +58,11 @@ def main() -> None:
     dm = read("table13_dm_tests.csv")
     split = read("table00_sample_split.csv")
 
-    # Best model by index (excluding pooled).
-    ret_best = (ret_eval[ret_eval["index"] != "Pooled"]
-                .sort_values(["index", "RMSE"]).groupby("index").first().reset_index())
-    vol_best = (vol_eval[vol_eval["index"] != "Pooled"]
-                .sort_values(["index", "RMSE_var"]).groupby("index").first().reset_index())
-    vol_best_q = (vol_eval[vol_eval["index"] != "Pooled"]
-                  .sort_values(["index", "QLIKE"]).groupby("index").first().reset_index())
-
-    # Average ranks across the four indices (collapse index-specific ARMA labels).
-    ret_rank_src = ret_eval[ret_eval["index"] != "Pooled"].copy()
-    ret_rank_src["model"] = ret_rank_src["model"].where(
-        ~ret_rank_src["model"].str.startswith("ARMA"), "ARMA (all)")
-    ret_rank = (ret_rank_src.groupby("model")[["rank_MAE", "rank_RMSE"]]
-                .mean().sort_values("rank_RMSE"))
-    vol_rank = (vol_eval[vol_eval["index"] != "Pooled"]
-                .groupby("model")[["rank_RMSE_var", "rank_QLIKE"]].mean().sort_values("rank_RMSE_var"))
-
-    # DM significance counts (5%).
-    dm_sig = dm[dm["DM_p"] < 0.05]
+    mz = read("table14_mz_calibration.csv")
+    mcs = read("table15_model_confidence_set.csv")
+    event = read("table16_event_sensitivity.csv")
+    pool = vol_eval[vol_eval["index"] == "Pooled"]
+    pooled_returns = ret_eval[ret_eval["index"] == "Pooled"]
 
     lines: list[str] = []
     add = lines.append
@@ -85,9 +71,9 @@ def main() -> None:
     add("> **运行状态：已实际运行（非模拟）。**  ")
     add(f"> 数据下载日期：{meta['download_date']}；数据源：{meta['source']}；"
         f"AKShare {meta['akshare_version']}。  ")
-    add(f"> 环境：Python {platform.python_version()}，pandas {pd.__version__}，"
+    add(f"> 报告生成环境：Python {platform.python_version()}，pandas {pd.__version__}，"
         f"NumPy {__import__('numpy').__version__}，statsmodels {__import__('statsmodels').__version__}，"
-        f"arch {__import__('arch').__version__}。  ")
+        f"arch {__import__('arch').__version__}。")
     add("> 本文件是**阶段性结果**，用于模型迭代，不是最终论文；所有数字由 "
         "`outputs/tables/*.csv` 自动读取生成。")
     add("")
@@ -111,8 +97,8 @@ def main() -> None:
         "ARMA 每 10 个交易日重新 MLE 估计（两次重估之间用最后一次参数滤波新增观测）；"
         "GARCH 族在每个预测起点重新估计。")
     add("")
-    add("**评价**：收益率用 MAE/RMSE；波动率主代理为 `r_t^2`，"
-        "稳健性代理为 5 日滚动平方收益均值；辅以 QLIKE 和 Diebold-Mariano 检验。")
+    add("收益率与波动率预测按 MAE 和 RMSE 评分。方差另报 QLIKE。"
+        "补充 DM 检验、MZ 校准回归和模型置信集。")
     add("")
     add("## 2. 数据与样本")
     add("")
@@ -244,67 +230,76 @@ def main() -> None:
     add("")
     add(md(ret_eval, ["index", "model", "H", "MAE", "RMSE", "MSE", "rank_MAE", "rank_RMSE"]))
     add("")
-    add("**按 RMSE 的最优模型**：")
-    for _, r in ret_best.iterrows():
-        add(f"- {INDICES[r['index']]['name_cn']}：{r['model']}，RMSE={r['RMSE']:.4f}，MAE={r['MAE']:.4f}")
+    add("收益率按百分点计。零预测和扩展历史均值为基准。GARCH 族的常数均值由似然估计，"
+        "可能与历史均值不同。这里仅比较 ARMA 与两个收益率基准。")
     add("")
-    sub852 = ret_eval[ret_eval["index"] == "000852"]
-    arma852 = sub852[sub852["model"].str.startswith("ARMA")].iloc[0]
-    zero852 = sub852[sub852["model"] == "Zero (RW)"].iloc[0]
-    add(f"中证1000 是一个例外：{arma852['model']} 的 RMSE={arma852['RMSE']:.4f}，"
-        f"略低于零预测的 {zero852['RMSE']:.4f}；但其 MAE={arma852['MAE']:.4f}，"
-        f"反而高于零预测的 {zero852['MAE']:.4f}。其余三个指数在 MAE 与 RMSE 上均为零预测最优。"
-        "因此“ARMA 是否更好”依赖于损失函数，不能给出统一结论。")
-    dm852 = dm[(dm["index"] == "000852") & (dm["market"] == "return") &
-               (dm["model_1"].str.startswith("ARMA")) & (dm["model_2"] == "Zero (RW)") &
-               (dm["loss"] == "sq")]
-    if len(dm852):
-        add(f"中证1000 的 ARMA(1,0) 对零预测的平方损失 DM 检验 p={dm852.iloc[0]['DM_p']:.4f}，"
-            "差异在统计上不显著。")
+    add("### 6.2 波动率与方差预测")
     add("")
-    add("平均排名（四个指数，越小越好）：")
+    add("波动率以条件标准差预测，对照当日绝对收益。基准为扩展历史标准差。"
+        "绝对收益通常低估条件标准差，误差仅衡量与该代理的距离。")
     add("")
-    add(md(ret_rank.reset_index(), ["model", "rank_MAE", "rank_RMSE"]))
+    add(md(vol_eval.replace({"model": {"Constant variance": "Historical std"}}),
+           ["index", "model", "dist", "H", "MAE_vol", "RMSE_vol", "rank_MAE_vol", "rank_RMSE_vol"]))
     add("")
-    add("注：GARCH 族的均值方程设为常数，其收益率预测与 `Constant mean` 基准完全相同，"
-        "因此收益率表不重复列出 GARCH 均值；GARCH 族只在波动率维度比较。")
+    add("方差预测的代理为平方收益，单位为百分点的平方。"
+        "平方收益的条件期望还包括条件均值的平方，均值较小时近似更好。")
     add("")
-    add("### 6.2 波动率预测")
+    add(md(vol_eval, ["index", "model", "dist", "H", "MAE_var", "RMSE_var", "QLIKE",
+                      "rank_MAE_var", "rank_RMSE_var", "rank_QLIKE"]))
     add("")
-    add(md(vol_eval, ["index", "model", "dist", "MAE_var", "RMSE_var", "QLIKE",
-                      "MAE_vol", "RMSE_vol", "RMSE_var5", "rank_RMSE_var", "rank_QLIKE"]))
+    add("Pooled 对所有指数日等权，RMSE 先平均平方误差再开方。以下为合并样本中各指标的最低值。")
     add("")
-    add("**按 RMSE_var 的最优模型**：")
-    for _, r in vol_best.iterrows():
-        add(f"- {INDICES[r['index']]['name_cn']}：{r['model']}-{r['dist']}，"
-            f"RMSE_var={r['RMSE_var']:.4f}，QLIKE={r['QLIKE']:.4f}")
+    winners = []
+    for target, frame, metrics in [
+        ("收益率", pooled_returns, ["MAE", "RMSE"]),
+        ("波动率", pool, ["MAE_vol", "RMSE_vol"]),
+        ("方差", pool, ["MAE_var", "RMSE_var", "QLIKE"]),
+    ]:
+        for metric in metrics:
+            best = frame[frame[metric] == frame[metric].min()]
+            model = "、".join(best.model)
+            if target == "波动率":
+                model = model.replace("Constant variance", "Historical std")
+            winners.append(f"{target} {metric} 最低为 {model}（{best[metric].iloc[0]:.4f}）")
+            add("- " + winners[-1])
     add("")
-    add("**按 QLIKE 的最优模型**：")
-    for _, r in vol_best_q.iterrows():
-        add(f"- {INDICES[r['index']]['name_cn']}：{r['model']}-{r['dist']}，"
-            f"QLIKE={r['QLIKE']:.4f}")
+    add("### 6.3 Diebold–Mariano 检验")
     add("")
-    add("平均排名（四个指数，越小越好）：")
+    add("损失差按模型 1 减模型 2，负值表示模型 1 平均损失更小。"
+        "abs 和 sq 分别表示绝对损失与平方损失。合并检验先平均同日各指数的损失，再按交易日做双侧 HAC(5) 检验。"
+        "嵌套模型和厚尾分布下需谨慎解释渐近 p 值。")
     add("")
-    add(md(vol_rank.reset_index(), ["model", "rank_RMSE_var", "rank_QLIKE"]))
+    add(md(dm[dm["index"] == "Pooled"], ["market", "loss", "model_1", "model_2",
+                                        "mean_loss_diff", "DM_stat", "DM_p", "Holm_p"]))
     add("")
-    add("**样本内与样本外的选择不一致**：AIC/BIC 在四个指数上都选 EGARCH-t，"
-        "但样本外按 RMSE_var 与 QLIKE 排名，GARCH-t 在四个指数上都排第 1；"
-        "EGARCH-t 的 MAE_var 最小、RMSE_var/QLIKE 反而略差。"
-        "这说明 AIC/BIC 偏好的模型不一定在特定预测损失下最优，"
-        "评价必须以样本外损失为准，并同时报告多种损失。")
+    original = dm[dm.family == "original"]
+    add(f"按指数的收益率和方差绝对、平方损失检验共 {len(original)} 项，"
+        f"5% 水平下原始显著数为 {(original.DM_p < .05).sum()}，"
+        f"Holm 校正后为 {(original.Holm_p < .05).sum()}。"
+        "新增波动率、QLIKE 和合并比较分别校正。表 13 另列 HAC(10/20) 结果。")
     add("")
-    add("### 6.3 Diebold-Mariano 检验（平方损失）")
+    add("### 6.4 Mincer–Zarnowitz 回归")
     add("")
-    dm_show = dm[(dm["loss"] == "sq") & (dm["market"].isin(["return", "variance"]))]
-    add(md(dm_show, ["index", "market", "model_1", "model_2",
-                     "mean_loss_diff", "DM_stat", "DM_p", "p_sig"]))
+    add("用实际收益或平方收益对预测值回归，以 HAC(5) 协方差联合检验截距为 0、斜率为 1。"
+        "预测值恒定时仅检验平均误差为零。未拒绝校准假设不能证明预测准确。")
     add("")
-    add(f"5% 显著的 DM 组合数：{len(dm_sig)} / {len(dm)}。"
-        "DM 仅作辅助，不替代 MAE/RMSE 主表；在 r² 代理噪声很大时，"
-        "很多差异在统计上不显著。绝对损失下的结论更偏向 GARCH 族："
-        "GARCH/EGARCH 相对常数方差的 MAE 改善在多数指数上显著；"
-        "平方损失下则多不显著，说明极端日的 r² 主导了平方损失。")
+    add(md(mz, ["index", "market", "model", "test", "alpha", "beta", "R2", "Wald", "p"]))
+    add("")
+    add("### 6.5 模型置信集（MCS）")
+    add("")
+    main = mcs[(mcs["index"] == "Pooled") & (mcs.block == 10)]
+    add(f"合并检验使用极差统计量和平均区块长 10 日的平稳自助抽样，重复 {main.reps.iloc[0]} 次。"
+        "90% 集合保留当前损失下不能排除的模型。表 15 同时列出 5 日、20 日区块与 95% 集合。")
+    add("")
+    included = main[main.in90].groupby(["market", "loss"]).model.agg("、".join).reset_index()
+    add(md(included.rename(columns={"model": "90% MCS"})))
+    add("")
+    add("### 6.6 极端行情敏感性")
+    add("")
+    add("仅在方差评分时排除 2024 年 9–10 月，模型及其输入保持不变。"
+        "event_SSE_share 为这两个月占全期平方误差的比例。主结果保留全部日期。")
+    add("")
+    add(md(event[event["index"] == "Pooled"]))
     add("")
     add("## 7. 图表")
     add("")
@@ -313,7 +308,7 @@ def main() -> None:
     add(fig("fig03_acf_pacf_000300.png", "图3 沪深300 收益率/平方收益率 ACF、PACF（其余指数同结构）"))
     add(fig("fig04_return_forecasts.png", "图4 测试集实际收益率与 ARMA/零预测"))
     add(fig("fig05_volatility_forecasts.png", "图5 测试集条件波动率预测"))
-    add(fig("fig06_volatility_rmse.png", "图6 GARCH 族方差预测 RMSE"))
+    add(fig("fig06_volatility_rmse.png", "图6 波动率与方差预测 RMSE"))
     add("")
     add("## 8. 本阶段结论与下一轮迭代")
     add("")
@@ -325,32 +320,23 @@ def main() -> None:
         "AIC/BIC 上最优，波动率持续性极高（β≈0.98–0.99）。")
     add("3. 杠杆效应很弱且方向不稳定；GJR 的 γ 不显著，EGARCH 的 γ 为负且仅中证500 "
         "在 10% 水平显著。")
-    add("4. 日频收益率的一步预测非常困难：零预测在沪深300、创业板指、中证500 的 "
-        "MAE 与 RMSE 均最优；中证1000 的 ARMA(1,0) 仅在 RMSE 上略优于零预测，"
-        "但 MAE 更差。Pooled 仍以零预测最优。ARMA 相对基准没有稳定、统一的优势。"
-        "波动率预测在 MAE 和 QLIKE 上优于常数方差基准，但平方损失下很多 DM 差异不显著，"
-        "且 RMSE 受极端日 r² 主导，不同损失下 GARCH 与 EGARCH 的排名会变化。")
+    add("4. " + "。".join(winners[i] for i in (1, 2, 3, 5)) + "。排名差异的统计证据见第 6 节。")
     add("")
     add("**必须说明的局限**")
     add("")
     add("- ARMA 每 10 个交易日重估一次，而非每日重估；GARCH 每日重估。"
         "下一轮应做“每日重估 ARMA”或“固定训练参数”的稳健性对照。")
     add("- GARCH 均值方程采用常数均值；未做含 MA 项的 ARMA-GARCH 联合估计。")
-    add("- 波动率代理 `r_t^2` 噪声很大；5 日滚动平方收益只是部分缓解，"
-        "不能替代高频已实现波动率。")
-    add("- 未显式建模结构突变（2015 股灾、2020 疫情、2024-09/10 行情），"
-        "也未做模型置信集（MCS）。")
+    add("- 绝对收益和平方收益均有测量噪声。未显式建模结构突变。")
     add("- 所有比较是统计预测比较，不涉及交易成本、仓位和可交易性。")
     add("")
     add("**下一轮建议（按优先级）**")
     add("")
-    add("1. **均值模型稳健性**：对创业板指同时跑 AIC(2,5) 与 BIC(0,0)，"
+    add("1. **均值模型稳健性**：对选择不同的指数同时跑 AIC 与 BIC 选定的模型，"
         "并比较固定训练参数 vs 每 10 日重估；增加 AR(1)-GARCH(1,1)-t 作为联合均值-波动模型。")
     add("2. **波动率模型扩展**：APARCH、FIGARCH、GARCH-skew-t；"
         "若可取得高频数据，用 5 分钟已实现波动率 RV 替代 r²，并做 HAR-RV 对照。")
-    add("3. **评价扩展**：Mincer-Zarnowitz 回归、模型置信集 MCS、"
-        "DM 的 Harvey-Leybourne-Newbold 小样本修正；分别报告全测试集与剔除"
-        "2024-09/10 极端日后的结果。")
+    add("3. **评价扩展** 可对嵌套模型增加 Clark–West 检验。")
     add("4. **结构变化**：滚动固定窗口（如 1000 日）与扩展窗口对比；"
         "对 2015、2020、2024 分段估计，检查参数稳定性。")
     add("5. **报告层面**：把本阶段表格整理为论文表格（三线表），"
