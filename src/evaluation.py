@@ -30,7 +30,7 @@ def validate_forecasts(ret, split, arma, garch):
             raise ValueError(f"{name}: actual returns differ from the input data")
 
     check(arma, "ARMA")
-    if not np.isfinite(arma.yhat_arma).all():
+    if not np.isfinite(arma[["yhat_arma", "yhat_bic"]]).all().all():
         raise ValueError("Non-finite ARMA forecast")
     if set(garch.model) != set(GARCH_SPECS):
         raise ValueError("Incomplete or unknown GARCH specifications")
@@ -88,11 +88,18 @@ def daily_losses(ret_fc, vol_all):
     for code, sub in ret_fc.groupby("index", sort=False):
         a = sub.set_index("date").sort_index()
         y = a.actual.to_numpy()
-        r = a[["yhat_arma", "yhat_const", "yhat_zero"]].copy()
-        r.columns = ["ARMA", "Constant mean", "Zero (RW)"]
+        r = a[["yhat_arma", "yhat_bic", "yhat_const", "yhat_zero"]].copy()
+        r.columns = ["ARMA-AIC", "ARMA-BIC", "Constant mean", "Zero (RW)"]
+        if "yhat_joint" in a:
+            r.insert(2, "Joint-t", a.yhat_joint)
+            r.insert(3, "Shrink", a.yhat_shrink)
+            r.insert(4, "Ridge-ARX", a.yhat_ridge)
         vol = vol_all[vol_all["index"] == code]
+        specs = list(GARCH_SPECS)
+        if "Joint-t" in vol.model.values:
+            specs.append("Joint-t")
         h = vol.pivot(index="date", columns="model", values="h").loc[
-            a.index, [*GARCH_SPECS, "Constant variance"]]
+            a.index, [*specs, "Constant variance"]]
         sigma = np.sqrt(h).rename(columns={"Constant variance": "Historical std"})
         for market, obs, f in [("return", y, r), ("volatility", abs(y), sigma), ("variance", y**2, h)]:
             err = f.sub(obs, axis=0)
@@ -127,19 +134,33 @@ def compare(panels, reps=MCS_REPS, blocks=BLOCKS):
             stat, p = dm(d)
             tests.append(dict(**keys, model_1=left, model_2=right, mean_loss_diff=d.mean(),
                               DM_stat=stat, DM_p=p, p_lag10=dm(d, 10)[1], p_lag20=dm(d, 20)[1]))
+        # The two criteria may select the same order. Bootstrap distinct losses
+        # once, then give identical models the same confidence-set membership.
+        representatives = {}
+        for model in panel:
+            representatives[model] = next(
+                (m for m in representatives if panel[m].equals(panel[model])), model)
+        distinct = panel[list(dict.fromkeys(representatives.values()))]
         for block in blocks:
-            mcs = MCS(panel, size=0.10, reps=reps, block_size=block, method="r",
-                      bootstrap="stationary", seed=SEED)
-            mcs.compute()
-            for model, p in mcs.pvalues.iloc[:, 0].items():
+            if distinct.shape[1] == 1:
+                pvalues = {distinct.columns[0]: 1.0}
+            else:
+                mcs = MCS(distinct, size=0.10, reps=reps, block_size=block, method="r",
+                          bootstrap="stationary", seed=SEED)
+                mcs.compute()
+                pvalues = mcs.pvalues.iloc[:, 0]
+            for model, representative in representatives.items():
+                p = pvalues[representative]
                 conf.append(dict(**keys, model=model, block=block, reps=reps, seed=SEED,
-                                 p_MCS=p, in90=model in mcs.included, in95=p > 0.05))
+                                 p_MCS=p, in90=p > 0.10, in95=p > 0.05))
 
     tests = pd.DataFrame(tests)
     # Keep the original 72 tests as a declared family, separate from new comparisons.
     tests["family"] = np.select(
-        [tests["index"].eq("Pooled"), tests.market.eq("volatility"), tests.loss.eq("QLIKE")],
-        ["pooled", "volatility", "QLIKE"], default="original")
+        [tests.model_1.isin(["Joint-t", "Shrink", "Ridge-ARX"]) | tests.model_2.isin(["Joint-t", "Shrink", "Ridge-ARX"]),
+         tests["index"].eq("Pooled"), tests.market.eq("volatility"), tests.loss.eq("QLIKE"),
+         tests.model_1.eq("ARMA-BIC") | tests.model_2.eq("ARMA-BIC")],
+        ["extension", "pooled", "volatility", "QLIKE", "BIC"], default="original")
     tests["Holm_p"] = tests.groupby("family").DM_p.transform(
         lambda p: multipletests(p.fillna(1), method="holm")[1]).where(tests.DM_p.notna())
     return tests, pd.DataFrame(conf), pd.DataFrame(sensitivity)

@@ -10,6 +10,17 @@
     "2015-01-01",
     "2024-12-31"
   ],
+  "format": "legacy cleaned CSV (duplicates before original cleaning unknown)",
+  "sha256": {
+    "000300": "7da0f2b1dd30d18c68cb2e225a2f232144518d050b05c5397ccfe1671dae023c",
+    "000852": "e37acb532f15d2fcdbf942e0d90dadf371aa07e9c17e001f241091b4bbb8d7fa",
+    "000905": "de471f9e19600e90c88b1b649c17745c1b58e9e7d68c12c81e3a7624f5ab5c50",
+    "399006": "0e348c010586c05a8ebaab5ebc72160b1f2c86e05d439b8b33d1bd4b3f9f9a20"
+  },
+  "sample_processed": [
+    "2015-01-01",
+    "2024-12-31"
+  ],
   "fields_raw_cn": [
     "日期",
     "开盘",
@@ -25,17 +36,22 @@
   ],
   "fields_used": [
     "date",
-    "close"
+    "close",
+    "open",
+    "high",
+    "low"
   ],
   "adjustment": "none - fqt=0; index closing level (not a dividend-adjusted stock price)",
   "return_formula": "r_t = 100 * (ln(P_t) - ln(P_{t-1}))",
-  "alignment": "inner join on trading dates common to all four indices",
+  "alignment": "require identical trading dates across all indices",
   "n_union_dates": 2431,
   "n_common_dates": 2431,
   "n_returns": 2430,
   "quality_checks": [
     {
       "code": "000300",
+      "raw_rows": 2431,
+      "raw_duplicate_dates": 0,
       "rows": 2431,
       "start": "2015-01-05",
       "end": "2024-12-31",
@@ -47,6 +63,8 @@
     },
     {
       "code": "399006",
+      "raw_rows": 2431,
+      "raw_duplicate_dates": 0,
       "rows": 2431,
       "start": "2015-01-05",
       "end": "2024-12-31",
@@ -58,6 +76,8 @@
     },
     {
       "code": "000905",
+      "raw_rows": 2431,
+      "raw_duplicate_dates": 0,
       "rows": 2431,
       "start": "2015-01-05",
       "end": "2024-12-31",
@@ -69,6 +89,8 @@
     },
     {
       "code": "000852",
+      "raw_rows": 2431,
+      "raw_duplicate_dates": 0,
       "rows": 2431,
       "start": "2015-01-05",
       "end": "2024-12-31",

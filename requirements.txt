@@ -1,5 +1,5 @@
 # Reproducible environment for the A-share index time-series study.
-# Python 3.12.7 was used for the reported run.
+# Python 3.12.14 was used for the offline run.
 numpy==1.26.4
 pandas==2.2.2
 scipy==1.13.1

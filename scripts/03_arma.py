@@ -1,21 +1,9 @@
-"""ARMA mean models: order selection, estimation, diagnostics and rolling forecasts.
-
-Design
-------
-* Order grid p,q = 0..5 on the chronological training sample (first 80%).
-* AIC and BIC are both recorded.  AIC is used for the out-of-sample model
-  because the target is one-step-ahead forecasting; BIC is reported as the
-  parsimony-based alternative.
-* Out-of-sample: expanding window, one-step-ahead.  Parameters are re-estimated
-  every ``ARMA_REFIT_EVERY`` trading days (default 10); between refits the
-  latest observations are filtered with the last estimated parameters.  Every
-  forecast for day t uses information up to t-1 only.
-"""
+"""Training-only ARMA grid, robust diagnostics and expanding AIC/BIC forecasts."""
 from __future__ import annotations
 
 import sys
-import time
 import warnings
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -24,201 +12,168 @@ from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
 from statsmodels.tsa.arima.model import ARIMA
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.tables import markdown as md  # noqa: E402
 from src.config import (  # noqa: E402
-    ARMA_MAX_P,
-    ARMA_MAX_Q,
-    DATA_PROCESSED,
-    OUT_FORECASTS,
-    OUT_TABLES,
-    TRAIN_FRAC,
+    ARMA_MAX_P, ARMA_MAX_Q, ARMA_MAXITER, ARMA_REFIT_EVERY,
+    DATA_PROCESSED, OUT_FORECASTS, OUT_TABLES, TRAIN_FRAC,
 )
 
-warnings.filterwarnings("ignore")
-ARMA_REFIT_EVERY = 10
-RNG_SEED = 20241120
+
+def fit_model(y, order, start_params=None):
+    """Fit without expensive covariance calculations until an order is selected."""
+    return ARIMA(y, order=order, trend="c").fit(
+        start_params=start_params, cov_type="none", method_kwargs={"maxiter": ARMA_MAXITER})
 
 
-def stars(p: float) -> str:
-    return "***" if p < 0.01 else "**" if p < 0.05 else "*" if p < 0.10 else ""
+def valid_fit(res):
+    return (res.mle_retvals.get("converged", False)
+            and np.isfinite([res.llf, res.aic, res.bic, *res.params]).all())
 
 
-def safe_fit(y: np.ndarray, order: tuple[int, int, int], start_params=None):
-    try:
-        kwargs = {}
-        if start_params is not None:
-            kwargs["start_params"] = np.asarray(start_params, dtype=float)
-        res = ARIMA(y, order=order, trend="c").fit(**kwargs)
-        return res
-    except Exception:
-        return None
-
-
-def select_orders(y_train: np.ndarray) -> tuple[pd.DataFrame, dict]:
-    rows = []
+def select_orders(y_train):
+    rows, params = [], {}
     for p in range(ARMA_MAX_P + 1):
         for q in range(ARMA_MAX_Q + 1):
-            res = safe_fit(y_train, (p, 0, q))
-            conv = bool(getattr(res, "mle_retvals", {}).get("converged", False)) if res is not None else False
-            rows.append({
-                "p": p,
-                "q": q,
-                "aic": float(res.aic) if res is not None else np.nan,
-                "bic": float(res.bic) if res is not None else np.nan,
-                "llf": float(res.llf) if res is not None else np.nan,
-                "converged": conv,
-                "n_params": (p + q + 2) if res is not None else np.nan,
-            })
+            row = dict(p=p, q=q, n_params=p+q+2, converged=False)
+            starts = {"default": None}
+            if p and q:
+                # Mixed ARMA likelihoods can have multiple local maxima.
+                starts["zero"] = np.r_[np.mean(y_train), np.zeros(p + q), np.var(y_train)]
+            messages = []
+            for name, start in starts.items():
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    try:
+                        res = fit_model(y_train, (p, 0, q), start)
+                        valid = bool(valid_fit(res))
+                        row[f"{name}_llf"] = res.llf
+                        row[f"{name}_converged"] = valid
+                        if valid and (not row["converged"] or res.llf > row["llf"]):
+                            row.update(aic=res.aic, bic=res.bic, llf=res.llf,
+                                       iterations=res.mle_retvals.get("iterations"),
+                                       converged=True, selected_start=name,
+                                       min_ar_root=min(abs(res.arroots), default=np.nan),
+                                       min_ma_root=min(abs(res.maroots), default=np.nan))
+                            params[p, q] = res.params.copy()
+                    except (ValueError, np.linalg.LinAlgError, FloatingPointError) as exc:
+                        row[f"{name}_converged"] = False
+                        messages.append(f"{name}: {exc}")
+                messages.extend(f"{name}: {w.message}" for w in caught)
+            row["warnings"] = " / ".join(messages)
+            rows.append(row)
     grid = pd.DataFrame(rows)
-    valid_all = grid.dropna(subset=["aic", "bic"])
-    if valid_all.empty:
-        raise RuntimeError("all ARMA fits failed")
-    # Only converged models are eligible: AIC/BIC of a non-converged fit are
-    # not reliable.  If (unexpectedly) none converged, fall back to all fits.
-    valid = valid_all[valid_all["converged"]]
+    valid = grid[grid.converged]
     if valid.empty:
-        valid = valid_all
-    best_aic = valid.sort_values(["aic", "p", "q"]).iloc[0]
-    best_bic = valid.sort_values(["bic", "p", "q"]).iloc[0]
-    chosen = best_aic
-    info = {
-        "best_aic_p": int(best_aic["p"]), "best_aic_q": int(best_aic["q"]),
-        "best_aic": float(best_aic["aic"]),
-        "best_bic_p": int(best_bic["p"]), "best_bic_q": int(best_bic["q"]),
-        "best_bic": float(best_bic["bic"]),
-        "chosen_p": int(chosen["p"]), "chosen_q": int(chosen["q"]),
-        "criterion_used": "AIC",
-        "aic_bic_agree": bool(best_aic["p"] == best_bic["p"] and best_aic["q"] == best_bic["q"]),
-        "n_converged": int(valid_all["converged"].sum()),
-        "n_grid": int(len(valid_all)),
-    }
-    return grid, info
+        raise RuntimeError("No finite converged ARMA candidates, check data and optimization")
+    info = dict(n_grid=len(grid), n_converged=len(valid))
+    selected = {}
+    for criterion in ("aic", "bic"):
+        best = valid.sort_values([criterion, "p", "q"]).iloc[0]
+        key = int(best.p), int(best.q)
+        info.update({f"best_{criterion}_p": key[0], f"best_{criterion}_q": key[1],
+                     f"best_{criterion}": best[criterion]})
+        selected[criterion] = key
+    info.update(chosen_p=selected["aic"][0], chosen_q=selected["aic"][1],
+                criterion_used="AIC", aic_bic_agree=selected["aic"] == selected["bic"])
+    return grid, info, selected, {key: params[key] for key in selected.values()}
 
 
-def param_frame(res) -> pd.DataFrame:
-    names = list(res.model.param_names)
-    coef = np.asarray(res.params, dtype=float).ravel()
-    se = np.asarray(res.bse, dtype=float).ravel()
-    tvals = np.asarray(res.tvalues, dtype=float).ravel()
-    pvals = np.asarray(res.pvalues, dtype=float).ravel()
-    ci = np.asarray(res.conf_int(), dtype=float)
-    out = pd.DataFrame({
-        "param": names,
-        "coef": coef,
-        "std_err": se,
-        "t": tvals,
-        "p_value": pvals,
-        "ci_low": ci[:, 0],
-        "ci_high": ci[:, 1],
-    })
-    out["sig"] = out["p_value"].map(stars)
-    return out
+def param_frame(res):
+    ci = np.asarray(res.conf_int())
+    frame = pd.DataFrame(dict(param=res.model.param_names, coef=res.params, std_err=res.bse,
+                              t=res.tvalues, p_value=res.pvalues, ci_low=ci[:, 0], ci_high=ci[:, 1],
+                              cov_type=res.cov_type))
+    frame["sig"] = np.select([frame.p_value < level for level in (.01, .05, .10)],
+                             ["***", "**", "*"], default="")
+    return frame
 
 
-def diagnostics(res) -> dict:
-    resid = np.asarray(res.resid, dtype=float)
-    lb = acorr_ljungbox(resid, lags=[10, 20], return_df=True)
-    lb2 = acorr_ljungbox(resid ** 2, lags=[10, 20], return_df=True)
-    lm_stat, lm_p, lm_f, lm_fp = het_arch(resid, nlags=10)
-    return {
-        "LB_resid_Q10": float(lb.loc[10, "lb_stat"]), "LB_resid_p10": float(lb.loc[10, "lb_pvalue"]),
-        "LB_resid_Q20": float(lb.loc[20, "lb_stat"]), "LB_resid_p20": float(lb.loc[20, "lb_pvalue"]),
-        "LB_resid2_Q10": float(lb2.loc[10, "lb_stat"]), "LB_resid2_p10": float(lb2.loc[10, "lb_pvalue"]),
-        "LB_resid2_Q20": float(lb2.loc[20, "lb_stat"]), "LB_resid2_p20": float(lb2.loc[20, "lb_pvalue"]),
-        "ARCHLM10_stat": float(lm_stat), "ARCHLM10_p": float(lm_p),
-    }
+def diagnostics(res):
+    resid = np.asarray(res.resid)
+    p, _, q = res.model.order
+    # Only the linear residual portmanteau test subtracts p+q from the lag.
+    lb = acorr_ljungbox(resid, lags=[10, 20], model_df=p+q)
+    squared = acorr_ljungbox(resid**2, lags=[10, 20])
+    lm, prob, _, _ = het_arch(resid, nlags=10, ddof=p+q)
+    row = dict(model_df=p+q, ARCHLM10_stat=lm, ARCHLM10_p=prob)
+    for name, result in [("resid", lb), ("resid2", squared)]:
+        for lag in (10, 20):
+            row[f"LB_{name}_Q{lag}"] = result.loc[lag, "lb_stat"]
+            row[f"LB_{name}_p{lag}"] = result.loc[lag, "lb_pvalue"]
+    return row
 
 
-def rolling_forecast(y: np.ndarray, n_train: int, order: tuple[int, int, int]) -> tuple[pd.DataFrame, list[dict]]:
-    n = len(y)
-    res = safe_fit(y[:n_train], order)
-    if res is None:
-        raise RuntimeError(f"initial ARMA{order} fit failed")
-    preds, events = [], []
-    for i in range(n_train, n):
-        is_refit = ((i - n_train) % ARMA_REFIT_EVERY == 0)
-        if is_refit and i > n_train:
-            new_res = safe_fit(y[:i], order, start_params=res.params)
-            if new_res is not None:
-                res = new_res
-                events.append({"date_idx": i, "event": "refit_ok"})
+def rolling_forecast(y, n_train, initial):
+    """Use predicted (one-step) values from the filter, never smoothed estimates."""
+    res = initial
+    forecasts = []
+    for i in range(n_train, len(y), ARMA_REFIT_EVERY):
+        if i > n_train:
+            for start in (res.params, None):
+                try:
+                    candidate = fit_model(y[:i], res.model.order, start)
+                    if valid_fit(candidate):
+                        res = candidate
+                        break
+                except (ValueError, np.linalg.LinAlgError, FloatingPointError) as exc:
+                    print(f"[ARMA] refit at {i} failed: {exc}", flush=True)
             else:
-                events.append({"date_idx": i, "event": "refit_failed_keep_old"})
-        try:
-            fc = float(np.ravel(res.forecast(1))[0])
-        except Exception:
-            fc = float(np.mean(y[:i]))
-            events.append({"date_idx": i, "event": "forecast_failed_mean_fallback"})
-        preds.append({"i": i, "yhat": fc, "n_obs": i, "refit": is_refit})
-        # Extend the information set by the realised observation.
-        try:
-            res = res.append(np.array([y[i]]), refit=False)
-        except Exception:
-            res = safe_fit(y[: i + 1], order)
-    return pd.DataFrame(preds), events
+                raise RuntimeError(f"No converged ARMA{res.model.order} refit at {i}")
+        block = y[i:i + ARMA_REFIT_EVERY]
+        # statsmodels computes fittedvalues[t] before updating with block[t].
+        forecasts.extend(res.extend(block).fittedvalues)
+    if not np.isfinite(forecasts).all():
+        raise RuntimeError(f"Invalid forecasts for {res.model.order}")
+    return np.asarray(forecasts)
 
 
-def main() -> None:
+def analyze(series):
+    code = series.name
+    n_train = int(TRAIN_FRAC * len(series))
+    y = series.to_numpy(dtype=float)
+    train = y[:n_train]
+    grid, info, selected, params = select_orders(train)
+    grid.insert(0, "index", code)
+    dates = series.index
+    info.update(index=code, n_train=n_train, n_test=len(y)-n_train,
+                train_start=dates[0].date(), train_end=dates[n_train-1].date(),
+                test_start=dates[n_train].date(), test_end=dates[-1].date())
+    pf, diag, forecasts = [], [], {}
+    for (p, q), values in params.items():
+        # Evaluate robust standard errors at the exact optimum used for selection.
+        fit = ARIMA(train, order=(p, 0, q), trend="c").filter(values, cov_type="robust")
+        forecasts[p, q] = rolling_forecast(y, n_train, fit)
+        if (p, q) == selected["aic"]:
+            info.update(loglik=fit.llf, aic=fit.aic, bic=fit.bic, params=fit.model.param_names)
+        for criterion, key in selected.items():
+            if key != (p, q):
+                continue
+            tags = dict(index=code, criterion=criterion.upper(), p=p, q=q)
+            frame = param_frame(fit)
+            for col, value in reversed(list(tags.items())):
+                frame.insert(0, col, value)
+            pf.append(frame)
+            diag.append(dict(**tags, **diagnostics(fit)))
+    idx = np.arange(n_train, len(y))
+    fc = pd.DataFrame(dict(date=dates[n_train:], index=code, actual=y[n_train:],
+                           yhat_arma=forecasts[selected["aic"]], yhat_bic=forecasts[selected["bic"]],
+                           n_obs=idx, refit=(idx-n_train) % ARMA_REFIT_EVERY == 0))
+    print(f"[ARMA] {code} {selected}, converged {info['n_converged']}/{len(grid)}", flush=True)
+    return grid, pd.DataFrame([info]), pd.concat(pf), pd.DataFrame(diag), fc
+
+
+def main():
     ret = pd.read_csv(DATA_PROCESSED / "returns_wide.csv", parse_dates=["date"], index_col="date")
-    n = len(ret)
-    n_train = int(np.floor(TRAIN_FRAC * n))
-    rng = np.random.default_rng(RNG_SEED)
-
-    grid_all, select_rows, param_rows, diag_rows, fc_frames = [], [], [], [], []
-    for code in ret.columns:
-        t0 = time.time()
-        y = ret[code].to_numpy(dtype=float)
-        y_train = y[:n_train]
-        print(f"[ARMA] {code}: grid {ARMA_MAX_P + 1}x{ARMA_MAX_Q + 1} on {n_train} obs ...", flush=True)
-        grid, info = select_orders(y_train)
-        grid.insert(0, "index", code)
-        grid_all.append(grid)
-
-        p, q = info["chosen_p"], info["chosen_q"]
-        res = safe_fit(y_train, (p, 0, q))
-        if res is None:
-            raise RuntimeError(f"{code}: chosen ARMA({p},{q}) failed")
-        info.update({"index": code, "n_train": n_train, "n_test": n - n_train,
-                     "train_start": str(ret.index[0].date()), "train_end": str(ret.index[n_train - 1].date()),
-                     "test_start": str(ret.index[n_train].date()), "test_end": str(ret.index[-1].date()),
-                     "loglik": float(res.llf), "aic": float(res.aic), "bic": float(res.bic),
-                     "params": list(res.model.param_names)})
-        select_rows.append(info)
-
-        pf = param_frame(res)
-        pf.insert(0, "index", code)
-        pf.insert(1, "p", p)
-        pf.insert(2, "q", q)
-        param_rows.append(pf)
-
-        dg = diagnostics(res)
-        dg.update({"index": code, "p": p, "q": q})
-        diag_rows.append(dg)
-
-        print(f"[ARMA] {code}: AIC=({info['best_aic_p']},{info['best_aic_q']}) "
-              f"BIC=({info['best_bic_p']},{info['best_bic_q']}) -> using ({p},{q}); "
-              f"rolling {n - n_train} steps ...", flush=True)
-        fc, events = rolling_forecast(y, n_train, (p, 0, q))
-        fc["date"] = ret.index[fc["i"]]
-        fc["index"] = code
-        fc["actual"] = y[fc["i"].to_numpy()]
-        fc["yhat_arma"] = fc["yhat"]
-        fc_frames.append(fc[["date", "index", "actual", "yhat_arma", "n_obs", "refit"]])
-        print(f"[ARMA] {code}: done in {time.time() - t0:.1f}s; refit failures="
-              f"{sum(e['event'] != 'refit_ok' for e in events)}", flush=True)
-
-    pd.concat(grid_all, ignore_index=True).to_csv(OUT_TABLES / "table04_arma_grid.csv", index=False, encoding="utf-8-sig")
-    sel = pd.DataFrame(select_rows)
-    sel.to_csv(OUT_TABLES / "table05_arma_selection.csv", index=False, encoding="utf-8-sig")
-    pd.concat(param_rows, ignore_index=True).to_csv(OUT_TABLES / "table06_arma_params.csv", index=False, encoding="utf-8-sig")
-    pd.DataFrame(diag_rows).to_csv(OUT_TABLES / "table07_arma_diagnostics.csv", index=False, encoding="utf-8-sig")
-    pd.concat(fc_frames, ignore_index=True).to_csv(OUT_FORECASTS / "arma_forecasts.csv", index=False, encoding="utf-8-sig")
-
-    for name, df in [("table04_arma_grid", pd.concat(grid_all, ignore_index=True)),
-                     ("table05_arma_selection", sel),
-                     ("table06_arma_params", pd.concat(param_rows, ignore_index=True)),
-                     ("table07_arma_diagnostics", pd.DataFrame(diag_rows))]:
-        (OUT_TABLES / f"{name}.md").write_text(df.round(4).to_markdown(index=False), encoding="utf-8")
-    print("[ARMA] all outputs written", flush=True)
+    with ProcessPoolExecutor(max_workers=min(4, len(ret.columns))) as pool:
+        results = list(pool.map(analyze, [ret[c] for c in ret]))
+    tables = ["table04_arma_grid", "table05_arma_selection", "table06_arma_params",
+              "table07_arma_diagnostics", "arma_forecasts"]
+    for name, parts in zip(tables, zip(*results)):
+        frame = pd.concat(parts, ignore_index=True)
+        folder = OUT_FORECASTS if name == "arma_forecasts" else OUT_TABLES
+        frame.to_csv(folder / f"{name}.csv", index=False, encoding="utf-8-sig")
+        if folder == OUT_TABLES:
+            (folder / f"{name}.md").write_text(md(frame), encoding="utf-8")
 
 
 if __name__ == "__main__":

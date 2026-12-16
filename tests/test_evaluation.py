@@ -48,17 +48,26 @@ class EvaluationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_forecasts(ret, split, a, g.assign(convergence_flag=1))
 
+    def test_equal_orders_share_mcs_membership(self):
+        x = np.random.default_rng(2).uniform(size=60)
+        frame = pd.DataFrame({"ARMA-AIC": x, "ARMA-BIC": x})
+        for panel in (frame, frame.assign(zero=1-x)):
+            dm_table, conf, _ = compare({("a", "return", "abs"): panel}, reps=100, blocks=[5])
+            self.assertTrue(pd.isna(dm_table.DM_p.iloc[0]))
+            self.assertEqual(conf.p_MCS.iloc[0], conf.p_MCS.iloc[1])
+
     def test_daily_pooling_and_mcs(self):
         rng = np.random.default_rng(23)
         dates = pd.date_range("2024-08-01", periods=75)
         returns, vol = [], []
         for code in ["a", "b"]:
             returns.append(pd.DataFrame(dict(index=code, date=dates, actual=rng.normal(size=75),
-                                             yhat_arma=rng.normal(size=75), yhat_const=0.01, yhat_zero=0.)))
+                                             yhat_arma=rng.normal(size=75), yhat_bic=rng.normal(size=75),
+                                             yhat_const=0.01, yhat_zero=0.)))
             for m in ["GARCH", "EGARCH", "GJR-GARCH", "Constant variance"]:
                 vol.append(pd.DataFrame(dict(index=code, date=dates, model=m, h=rng.uniform(.3, 3, 75))))
         panels, mz = daily_losses(pd.concat(returns), pd.concat(vol))
-        self.assertEqual(len(mz), 14)
+        self.assertEqual(len(mz), 16)
         for (code, market, loss), pooled in panels.items():
             if code == "Pooled":
                 pd.testing.assert_frame_equal(pooled, (panels["a", market, loss] + panels["b", market, loss]) / 2)

@@ -18,6 +18,8 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".vendor"))
 from src.evaluation import compare, daily_losses, qlike, validate_forecasts
+from src.robustness import joint_test, error_tests, proxy_scores, quote_frames, ridge_path
+from src.tables import markdown as md  # noqa: E402
 from src.config import DATA_PROCESSED, OUT_FIGURES, OUT_FORECASTS, OUT_TABLES, TRAIN_FRAC  # noqa: E402
 from src.plots import COLORS, label, save, style  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
@@ -36,7 +38,7 @@ def err_metrics(y: np.ndarray, f: np.ndarray) -> dict:
 def save_table(frame, name):
     frame.to_csv(OUT_TABLES / f"{name}.csv", index=False, encoding="utf-8-sig")
     (OUT_TABLES / f"{name}.md").write_text(
-        frame.round(6).fillna("").to_markdown(index=False), encoding="utf-8")
+        md(frame), encoding="utf-8")
 
 
 # Data assembly
@@ -51,6 +53,14 @@ def main() -> None:
 
     validate_forecasts(ret, n_train, arma, garch)
 
+    comp = pd.read_csv(OUT_TABLES / "table08_garch_comparison.csv", dtype={"index": str})
+    comp = comp[comp.convergence_flag.eq(0)]
+    group = ["index", "model"]
+    chosen = comp.loc[comp.groupby(group).bic.idxmin()].set_index(group).dist.sort_index()
+    actual_dist = garch.groupby(group).dist.first().sort_index()
+    if not actual_dist.equals(chosen):
+        raise ValueError("Forecast distributions do not match training BIC selection")
+
     # Constant-mean and random-walk benchmarks on exactly the same dates.
     bench = []
     for code in ret.columns:
@@ -63,6 +73,22 @@ def main() -> None:
     if not np.allclose(ret_fc["actual"], ret_fc["actual_bench"]):
         raise ValueError("actual return mismatch between ARMA forecasts and benchmark grid")
 
+    joint = joint_test(ret, n_train)
+    ret_fc = ret_fc.merge(joint[["date", "index", "yhat_joint", "yhat_shrink"]],
+                          on=["date", "index"], how="left", validate="one_to_one")
+    quotes = quote_frames(ret)
+    joint_info = pd.read_csv(OUT_TABLES / "table17_joint.csv", dtype={"index": str}).set_index("index")
+    forecasts, grid = [], []
+    for code in ret:
+        inner = n_train - int(joint_info.loc[code, "n_validation"])
+        pred, scores = ridge_path(ret[code], quotes[code], n_train, inner)
+        forecasts.append(pd.DataFrame(dict(index=code, date=ret.index[n_train:], yhat_ridge=pred)))
+        grid.append(scores.assign(index=code))
+    save_table(pd.concat(grid), "table20_ridge_validation")
+    ret_fc = ret_fc.merge(pd.concat(forecasts), on=["date", "index"], validate="one_to_one")
+    ret_fc.to_csv(OUT_FORECASTS / "return_panel.csv", index=False, encoding="utf-8-sig")
+    save_table(error_tests(ret_fc), "table18_error_tests")
+
     # Sample split table.
     split_rows = []
     for code in ret.columns:
@@ -74,14 +100,22 @@ def main() -> None:
         })
     split = pd.DataFrame(split_rows)
     split.to_csv(OUT_TABLES / "table00_sample_split.csv", index=False, encoding="utf-8-sig")
-    (OUT_TABLES / "table00_sample_split.md").write_text(split.to_markdown(index=False), encoding="utf-8")
+    (OUT_TABLES / "table00_sample_split.md").write_text(md(split), encoding="utf-8")
 
     # ------------------------------------------------------------------
     # Return forecast evaluation
     # ------------------------------------------------------------------
     arma_orders = pd.read_csv(OUT_TABLES / "table05_arma_selection.csv", dtype={"index": str})
-    order_map = {r["index"]: f"ARMA({int(r['chosen_p'])},{int(r['chosen_q'])})" for _, r in arma_orders.iterrows()}
+    if (not arma_orders["index"].is_unique or set(arma_orders["index"]) != set(ret.columns)
+            or not arma_orders.n_train.eq(n_train).all()
+            or not arma_orders.train_end.eq(str(ret.index[n_train - 1].date())).all()
+            or not arma_orders.test_end.eq(str(ret.index[-1].date())).all()):
+        raise ValueError("ARMA selection and forecast samples do not match")
+    order_map = {r["index"]: f"AIC ARMA({int(r['best_aic_p'])},{int(r['best_aic_q'])})"
+                 for _, r in arma_orders.iterrows()}
 
+    bic_order_map = {r["index"]: f"BIC ARMA({int(r['best_bic_p'])},{int(r['best_bic_q'])})"
+                     for _, r in arma_orders.iterrows()}
     ret_rows = []
     for code in ret.columns:
         sub = ret_fc[ret_fc["index"] == code].sort_values("date")
@@ -89,6 +123,10 @@ def main() -> None:
         models = {
             "Zero (RW)": sub["yhat_zero"].to_numpy(),
             "Constant mean": sub["yhat_const"].to_numpy(),
+            "Ridge-ARX": sub.yhat_ridge.to_numpy(),
+            "Joint-t": sub.yhat_joint.to_numpy(),
+            "Shrink": sub.yhat_shrink.to_numpy(),
+            bic_order_map[code]: sub["yhat_bic"].to_numpy(),
             order_map[code]: sub["yhat_arma"].to_numpy(),
         }
         for name, f in models.items():
@@ -102,26 +140,27 @@ def main() -> None:
     # Pooled (all index-day observations, equal weight per observation).
     pooled_rows = []
     for name, grp in ret_fc.melt(id_vars=["date", "index", "actual"],
-                                 value_vars=["yhat_zero", "yhat_const", "yhat_arma"],
+                                 value_vars=["yhat_zero", "yhat_const", "yhat_arma", "yhat_bic", "yhat_joint", "yhat_shrink", "yhat_ridge"],
                                  var_name="model", value_name="yhat").groupby("model"):
-        mapping = {"yhat_zero": "Zero (RW)", "yhat_const": "Constant mean", "yhat_arma": "ARMA"}
+        mapping = {"yhat_zero": "Zero (RW)", "yhat_const": "Constant mean", "yhat_arma": "ARMA-AIC", "yhat_bic": "ARMA-BIC",
+                   "yhat_joint": "Joint-t", "yhat_shrink": "Shrink", "yhat_ridge": "Ridge-ARX"}
         row = {"index": "Pooled", "model": mapping[name]}
         row.update(err_metrics(grp["actual"].to_numpy(), grp["yhat"].to_numpy()))
         pooled_rows.append(row)
-    # Rename pooled ARMA to a generic label (orders differ by index).
     pooled = pd.DataFrame(pooled_rows)
-    pooled["model"] = pooled["model"].replace({"ARMA": "ARMA (index-specific order)"})
     pooled["rank_MAE"] = pooled["MAE"].rank(method="min")
     pooled["rank_RMSE"] = pooled["RMSE"].rank(method="min")
     ret_eval_full = pd.concat([ret_eval, pooled], ignore_index=True)
     ret_eval_full.to_csv(OUT_TABLES / "table11_return_forecast_eval.csv", index=False, encoding="utf-8-sig")
     (OUT_TABLES / "table11_return_forecast_eval.md").write_text(
-        ret_eval_full.round(4).to_markdown(index=False), encoding="utf-8")
+        md(ret_eval_full), encoding="utf-8")
 
     # ------------------------------------------------------------------
     # Volatility forecast evaluation
     # ------------------------------------------------------------------
-    vol = garch.copy()
+    joint_vol = joint.assign(model="Joint-t", dist="t", mu=joint.yhat_joint, sigma=np.sqrt(joint.h),
+                             fit_ok=True, convergence_flag=0)
+    vol = pd.concat([garch, joint_vol[garch.columns]], ignore_index=True)
     vol["r2"] = vol["actual"] ** 2
     vol["abs_r"] = vol["actual"].abs()
 
@@ -162,6 +201,9 @@ def main() -> None:
     vol_eval = vol_eval_full[vol_eval_full["index"] != "Pooled"]
     save_table(vol_eval_full, "table12_vol_forecast_eval")
 
+    proxies, scores = proxy_scores(ret, n_train, vol_all, quotes)
+    proxies.to_csv(OUT_FORECASTS / "range_proxies.csv", index=False, encoding="utf-8-sig")
+    save_table(scores, "table19_proxy_scores")
     panels, mz = daily_losses(ret_fc, vol_all)
     dm_df, mcs, sensitivity = compare(panels)
     save_table(dm_df, "table13_dm_tests")
@@ -178,11 +220,12 @@ def main() -> None:
         sub = ret_fc[ret_fc["index"] == code].sort_values("date")
         ax.plot(sub["date"], sub["actual"], color="0.65", lw=0.6, label="Actual")
         ax.plot(sub["date"], sub["yhat_arma"], color=COLORS.get(code, "C3"), lw=0.9, label=order_map[code])
+        ax.plot(sub["date"], sub["yhat_bic"], color="#d18b34", lw=0.85, label=bic_order_map[code])
+        ax.plot(sub["date"], sub["yhat_joint"], color="#732e80", lw=.75, label="Joint-t")
         ax.axhline(0.0, color="black", lw=0.6, ls="--", label="Zero / RW")
         ax.set_title(label(code))
         ax.set_ylabel("Return (%)")
-        if code == list(ret.columns)[0]:
-            ax.legend(loc="lower left", ncol=2, fontsize=7)
+        ax.legend(loc="lower left", ncol=2, fontsize=7)
     for ax in axes[-1]:
         ax.set_xlabel("Date")
         ax.xaxis.set_major_locator(mdates.MonthLocator(interval=3))
@@ -199,7 +242,7 @@ def main() -> None:
         sub = vol[vol["index"] == code]
         first = sub[sub["model"] == "GARCH"].sort_values("date")
         ax.plot(first["date"], first["abs_r"], color="0.75", lw=0.55, label="|r_t|")
-        for model, color in zip(["GARCH", "EGARCH", "GJR-GARCH"], ["#1f77b4", "#d62728", "#2ca02c"]):
+        for model, color in zip(["GARCH", "EGARCH", "GJR-GARCH", "Joint-t"], ["#1f77b4", "#d62728", "#2ca02c", "#732e80"]):
             s = sub[sub["model"] == model].sort_values("date")
             ax.plot(s["date"], s["sigma"], color=color, lw=0.9, label=model)
         ax.set_title(label(code))
@@ -224,9 +267,9 @@ def main() -> None:
     ]:
         matrix = vol_eval.pivot(index="index", columns="model", values=metric).loc[ret.columns]
         matrix.rename(columns={"Constant variance": "Historical baseline"}, index=label).plot.bar(
-            ax=ax, rot=0, legend=False, color=["#adbaca", "#d18b34", "#1f4e79", "#248579"])
+            ax=ax, rot=0, legend=False, color=["#adbaca", "#d18b34", "#1f4e79", "#248579", "#732e80"])
         ax.set(title=title, ylabel=unit, xlabel="")
-    axes[0].legend(ncol=4, fontsize=8, loc="upper left")
+    axes[0].legend(ncol=5, fontsize=8, loc="upper left")
     axes[0].set_ylim(top=axes[0].get_ylim()[1] * 1.2)
     save(fig, OUT_FIGURES / "fig06_volatility_rmse.png", tight=False)
 
@@ -236,7 +279,7 @@ def main() -> None:
     best_ret = {}
     for code in list(ret.columns) + ["Pooled"]:
         sub = ret_eval_full[ret_eval_full["index"] == code].sort_values("RMSE")
-        best_ret[code] = {"best_by_RMSE": sub.iloc[0]["model"], "RMSE": float(sub.iloc[0]["RMSE"]),
+        best_ret[code] = {"best_by_RMSE": ", ".join(sub.loc[sub.rank_RMSE.eq(1), "model"]), "RMSE": float(sub.iloc[0]["RMSE"]),
                           "MAE": float(sub.iloc[0]["MAE"])}
     best_vol = {}
     for code in list(ret.columns) + ["Pooled"]:
@@ -253,11 +296,11 @@ def main() -> None:
         "train": [str(ret.index[0].date()), str(ret.index[n_train - 1].date())],
         "test": [str(ret.index[n_train].date()), str(ret.index[-1].date())],
         "arma_orders": order_map,
+        "arma_bic_orders": bic_order_map,
         "best_return_model": best_ret,
         "best_vol_model": best_vol,
         "garch_comparison_best": {},
     }
-    comp = pd.read_csv(OUT_TABLES / "table08_garch_comparison.csv", dtype={"index": str})
     for code, sub in comp.groupby("index"):
         a = sub.sort_values("aic").iloc[0]
         b = sub.sort_values("bic").iloc[0]

@@ -1,4 +1,4 @@
-﻿"""GARCH-family volatility models.
+"""GARCH-family volatility models.
 
 Models
 ------
@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import sys
 import time
-import warnings
 from pathlib import Path
 
 import numpy as np
@@ -33,19 +32,18 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / ".vendor"))
-from src.config import DATA_PROCESSED, OUT_FORECASTS, OUT_TABLES, TRAIN_FRAC  # noqa: E402
+from src.tables import markdown as md  # noqa: E402
+from src.config import DATA_PROCESSED, GARCH_DISTS, OUT_FORECASTS, OUT_TABLES, TRAIN_FRAC  # noqa: E402
 
 from arch import arch_model  # noqa: E402
 from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch  # noqa: E402
 
-warnings.filterwarnings("ignore")
 
 SPECS = {
     "GARCH": dict(vol="GARCH", p=1, q=1),
     "GJR-GARCH": dict(vol="GARCH", p=1, o=1, q=1),
     "EGARCH": dict(vol="EGARCH", p=1, o=1, q=1),
 }
-DISTS = ("normal", "t")
 
 
 def stars(p: float) -> str:
@@ -53,18 +51,19 @@ def stars(p: float) -> str:
 
 
 def fit_model(y: np.ndarray, spec: str, dist: str, start_params=None):
-    try:
-        kwargs = dict(mean="Constant", dist=dist, **SPECS[spec])
-        am = arch_model(y, **kwargs)
-        kw = {"disp": "off", "show_warning": False}
-        if start_params is not None:
-            kw["starting_values"] = np.asarray(start_params, dtype=float)
-        res = am.fit(**kw)
-        if not np.isfinite(res.loglikelihood):
-            return None
-        return res
-    except Exception:
-        return None
+    # Retry once from default initial values with a larger iteration budget.
+    for start, limit in [(start_params, 500), (None, 1000)]:
+        am = arch_model(y, mean="Constant", dist=dist, **SPECS[spec])
+        try:
+            res = am.fit(disp="off", starting_values=start, options={"maxiter": limit})
+        except (ValueError, np.linalg.LinAlgError, FloatingPointError) as exc:
+            print(f"[GARCH] {spec}-{dist} n={len(y)}: {exc}", flush=True)
+            continue
+        if (res.convergence_flag == 0
+                and np.isfinite([res.loglikelihood, res.aic, res.bic, *res.params]).all()):
+            return res
+        print(f"[GARCH] invalid fit {spec}-{dist} n={len(y)} flag={res.convergence_flag}", flush=True)
+    return None
 
 
 def persistence(spec: str, params: pd.Series) -> float:
@@ -93,39 +92,22 @@ def diag(res) -> dict:
     }
 
 
-def rolling_garch(y: np.ndarray, n_train: int, spec: str, dist: str) -> tuple[pd.DataFrame, dict]:
-    n = len(y)
-    res = fit_model(y[:n_train], spec, dist)
-    if res is None:
-        raise RuntimeError(f"initial {spec}-{dist} fit failed")
-    prev_params = np.asarray(res.params, dtype=float)
+def rolling_garch(y: np.ndarray, n_train: int, spec: str, dist: str) -> pd.DataFrame:
     rows = []
-    n_fail = 0
-    for i in range(n_train, n):
-        ok = True
-        if i > n_train:
-            new = fit_model(y[:i], spec, dist, start_params=prev_params)
-            if new is not None:
-                res = new
-                prev_params = np.asarray(new.params, dtype=float)
-            else:
-                ok = False
-                n_fail += 1
-        if ok:
-            try:
-                f = res.forecast(horizon=1, reindex=False)
-                h = float(f.variance.values[-1, 0])
-                mu = float(f.mean.values[-1, 0])
-            except Exception:
-                ok = False
-                n_fail += 1
-        if not ok or not np.isfinite(h) or h <= 0:
-            h = float(np.var(y[:i], ddof=1))
-            mu = float(np.mean(y[:i]))
-            ok = False
+    prev_params = None
+    for i in range(n_train, len(y)):
+        res = fit_model(y[:i], spec, dist, start_params=prev_params)
+        if res is None:
+            raise RuntimeError(f"No converged {spec}-{dist} fit at {i}")
+        prev_params = np.asarray(res.params, dtype=float)
+        f = res.forecast(horizon=1, reindex=False)
+        h = float(f.variance.values[-1, 0])
+        mu = float(f.mean.values[-1, 0])
+        if not np.isfinite([h, mu]).all() or h <= 0:
+            raise RuntimeError(f"Invalid {spec}-{dist} forecast at {i}")
         rows.append({"i": i, "mu": mu, "h": h, "sigma": np.sqrt(h),
-                     "n_obs": i, "fit_ok": bool(ok), "convergence_flag": int(getattr(res, "convergence_flag", -1))})
-    return pd.DataFrame(rows), {"n_fail": n_fail}
+                     "n_obs": i, "fit_ok": True, "convergence_flag": res.convergence_flag})
+    return pd.DataFrame(rows)
 
 
 def main() -> None:
@@ -139,15 +121,13 @@ def main() -> None:
         y = ret[code].to_numpy(dtype=float)
         y_train = y[:n_train]
         print(f"[GARCH] {code}: training comparison ...", flush=True)
-        results: dict[tuple[str, str], object] = {}
         for spec in SPECS:
-            for dist in DISTS:
+            for dist in GARCH_DISTS:
                 t0 = time.time()
                 res = fit_model(y_train, spec, dist)
                 if res is None:
                     print(f"  {spec}-{dist}: FAILED", flush=True)
                     continue
-                results[(spec, dist)] = res
                 p = res.params
                 d = diag(res)
                 row = {
@@ -174,22 +154,22 @@ def main() -> None:
                       f"bic={res.bic:.1f} ({time.time() - t0:.2f}s)", flush=True)
 
         comp = pd.DataFrame([r for r in comp_rows if r["index"] == code])
-        comp["aic_rank"] = comp["aic"].rank(method="first")
-        comp["bic_rank"] = comp["bic"].rank(method="first")
+        if comp.empty:
+            raise RuntimeError(f"{code}: no converged volatility models")
 
         # Distribution choice for each volatility specification: lower BIC.
         chosen_dist = {}
         for spec in SPECS:
             sub = comp[comp["model"] == spec]
             if sub.empty:
-                continue
+                raise RuntimeError(f"{code}: no converged distribution for {spec}")
             chosen_dist[spec] = sub.sort_values("bic").iloc[0]["dist"]
         print(f"[GARCH] {code}: chosen dist by BIC = {chosen_dist}", flush=True)
 
         for spec, dist in chosen_dist.items():
             print(f"[GARCH] {code}: rolling {spec}-{dist} over {n - n_train} days ...", flush=True)
             t0 = time.time()
-            fc, info = rolling_garch(y, n_train, spec, dist)
+            fc = rolling_garch(y, n_train, spec, dist)
             fc["date"] = ret.index[fc["i"]]
             fc["index"] = code
             fc["model"] = spec
@@ -197,17 +177,17 @@ def main() -> None:
             fc["actual"] = y[fc["i"].to_numpy()]
             fc_frames.append(fc[["date", "index", "model", "dist", "actual", "mu", "h", "sigma",
                                  "n_obs", "fit_ok", "convergence_flag"]])
-            print(f"           done in {time.time() - t0:.1f}s, failures={info['n_fail']}", flush=True)
+            print(f"           done in {time.time() - t0:.1f}s", flush=True)
 
     comp_df = pd.DataFrame(comp_rows)
     comp_df.to_csv(OUT_TABLES / "table08_garch_comparison.csv", index=False, encoding="utf-8-sig")
-    (OUT_TABLES / "table08_garch_comparison.md").write_text(comp_df.round(4).to_markdown(index=False), encoding="utf-8")
+    (OUT_TABLES / "table08_garch_comparison.md").write_text(md(comp_df), encoding="utf-8")
     params_df = pd.DataFrame(param_rows)
     params_df.to_csv(OUT_TABLES / "table09_garch_params.csv", index=False, encoding="utf-8-sig")
-    (OUT_TABLES / "table09_garch_params.md").write_text(params_df.round(4).to_markdown(index=False), encoding="utf-8")
+    (OUT_TABLES / "table09_garch_params.md").write_text(md(params_df), encoding="utf-8")
     diag_df = pd.DataFrame(diag_rows)
     diag_df.to_csv(OUT_TABLES / "table10_garch_diagnostics.csv", index=False, encoding="utf-8-sig")
-    (OUT_TABLES / "table10_garch_diagnostics.md").write_text(diag_df.round(4).to_markdown(index=False), encoding="utf-8")
+    (OUT_TABLES / "table10_garch_diagnostics.md").write_text(md(diag_df), encoding="utf-8")
     pd.concat(fc_frames, ignore_index=True).to_csv(OUT_FORECASTS / "garch_forecasts.csv", index=False, encoding="utf-8-sig")
     print("[GARCH] all outputs written", flush=True)
 

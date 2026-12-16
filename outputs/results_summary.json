@@ -48,68 +48,74 @@
     "2024-12-31"
   ],
   "arma_orders": {
-    "000300": "ARMA(3,2)",
-    "399006": "ARMA(2,5)",
-    "000905": "ARMA(2,3)",
-    "000852": "ARMA(1,0)"
+    "000300": "AIC ARMA(5,5)",
+    "399006": "AIC ARMA(2,5)",
+    "000905": "AIC ARMA(5,4)",
+    "000852": "AIC ARMA(4,3)"
+  },
+  "arma_bic_orders": {
+    "000300": "BIC ARMA(2,2)",
+    "399006": "BIC ARMA(0,0)",
+    "000905": "BIC ARMA(2,3)",
+    "000852": "BIC ARMA(1,0)"
   },
   "best_return_model": {
     "000300": {
-      "best_by_RMSE": "Zero (RW)",
-      "RMSE": 1.1171114960765616,
-      "MAE": 0.7606194076323292
+      "best_by_RMSE": "Ridge-ARX",
+      "RMSE": 1.1151435951655826,
+      "MAE": 0.759843488719606
     },
     "399006": {
-      "best_by_RMSE": "Zero (RW)",
-      "RMSE": 1.8845709519060614,
+      "best_by_RMSE": "Zero (RW), Ridge-ARX, Shrink",
+      "RMSE": 1.8845709519060603,
       "MAE": 1.193313108825775
     },
     "000905": {
-      "best_by_RMSE": "Zero (RW)",
-      "RMSE": 1.4023962259582394,
-      "MAE": 0.9308779812733489
+      "best_by_RMSE": "Ridge-ARX",
+      "RMSE": 1.4021072810474604,
+      "MAE": 0.9310742206714403
     },
     "000852": {
-      "best_by_RMSE": "ARMA(1,0)",
-      "RMSE": 1.626621008093371,
-      "MAE": 1.1158665150858251
+      "best_by_RMSE": "BIC ARMA(1,0)",
+      "RMSE": 1.6266210080960413,
+      "MAE": 1.1158665150858857
     },
     "Pooled": {
-      "best_by_RMSE": "Zero (RW)",
-      "RMSE": 1.535368396929824,
-      "MAE": 0.9991187800748106
+      "best_by_RMSE": "Ridge-ARX",
+      "RMSE": 1.5349186523769867,
+      "MAE": 0.9990577074362851
     }
   },
   "best_vol_model": {
     "000300": {
       "best_by_RMSE_var": "GARCH",
       "dist": "t",
-      "RMSE_var": 4.29269097406235,
-      "QLIKE": 1.4231692722690747
+      "RMSE_var": 4.292690484122068,
+      "QLIKE": 1.4231669652230436
     },
     "399006": {
       "best_by_RMSE_var": "GARCH",
       "dist": "t",
-      "RMSE_var": 16.007929715849063,
-      "QLIKE": 1.5115780301006327
+      "RMSE_var": 16.007936830081725,
+      "QLIKE": 1.511578679193897
     },
     "000905": {
       "best_by_RMSE_var": "GARCH",
       "dist": "t",
-      "RMSE_var": 6.388127887103604,
-      "QLIKE": 1.6395588677321535
+      "RMSE_var": 6.38812784345512,
+      "QLIKE": 1.6395576702096415
     },
     "000852": {
       "best_by_RMSE_var": "GARCH",
       "dist": "t",
-      "RMSE_var": 7.461770788623616,
-      "QLIKE": 1.5201136610684913
+      "RMSE_var": 7.461764025293553,
+      "QLIKE": 1.5201011735816383
     },
     "Pooled": {
       "best_by_RMSE_var": "GARCH",
       "dist": "t",
-      "RMSE_var": 9.632850185566928,
-      "QLIKE": 1.523604957792588
+      "RMSE_var": 9.63285176961956,
+      "QLIKE": 1.5236011220520551
     }
   },
   "garch_comparison_best": {

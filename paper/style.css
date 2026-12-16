@@ -1,0 +1,25 @@
+@page { size:A4; margin:21mm 20mm 19mm;
+ @top-left { content:"MFM5110    /    GROUP 07"; font: bold 9pt 'DejaVu Sans'; letter-spacing:.9pt; color:#176961 }
+ @top-right { content:"金融时间序列分析    ·    2015–2024"; font:9pt 'Noto Sans CJK SC'; color:#476473 }
+ @bottom-left { content:"A 股宽基指数的收益率与波动率预测"; font:8pt 'Noto Sans CJK SC'; color:#536775 }
+ @bottom-right { content:counter(page) "    /    " counter(pages); font:9pt 'DejaVu Sans'; color:#176961 }
+}
+body {margin:0;color:#172e40;font:10.3pt/1.59 'DejaVu Serif','Noto Serif CJK SC';}
+h1,h2,h3,strong,table,figcaption{font-family:'DejaVu Sans','Noto Sans CJK SC';}
+h1,h2{color:#103758;border-top:2.2pt solid #126c64;margin:0 0 12pt; padding-top:9pt;}
+h1{font-size:21.5pt}
+h2{break-before:page;font-size:17.5pt;}
+h3{color:#136960;font-size:12pt; margin:11pt 0 3pt;}
+p{margin:5.6pt 0;text-align:justify;}
+strong{font-size:10pt;color:#123e61}
+table{width:100%;font-size:9pt;border-collapse:collapse;border-bottom:1pt solid #20675e;margin:5pt 0 10pt; font-variant-numeric: tabular-nums;}
+th{background:#164561;color:white;}
+th,td{padding:3pt 5pt}
+tbody tr:nth-child(even){background:#edf5f5}
+td strong{font-size:9pt;color:#0c6353;}
+ul,ol{margin:5pt 0;padding-left:18pt}
+ol{font:10.2pt/1.4 'DejaVu Serif'}
+li{margin-bottom:4pt}
+img{width:76%;display:block;margin:auto}
+figure{margin:6pt 0;}figcaption{font-size:8.6pt;color:#3d5666;text-align:center}
+a{color:#126c64}

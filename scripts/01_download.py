@@ -1,18 +1,10 @@
-"""Data download and cleaning.
-
-Source
-------
-AKShare 1.19.1, function ``index_zh_a_hist`` (Eastmoney daily index quotes).
-The raw payload is saved unchanged (apart from column renaming) under
-``data/raw/<code>.csv``; the processed wide tables are built from those files.
-
-Reproduce
----------
-    python scripts/01_download.py
-"""
+"""Download raw AKShare data, or verify and rebuild from the local snapshot."""
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
+from io import BytesIO
 import sys
 import time
 from datetime import datetime
@@ -25,7 +17,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.config import (  # noqa: E402
     DATA_PROCESSED,
     DATA_RAW,
-    DOWNLOAD_DATE,
     INDICES,
     RET_SCALE,
     SAMPLE_END,
@@ -71,18 +62,33 @@ def fetch_one(code: str, retries: int = 3) -> pd.DataFrame:
 
 def clean_one(df: pd.DataFrame, code: str) -> tuple[pd.DataFrame, dict]:
     df = df.rename(columns=COLUMN_MAP).copy()
-    required = ["date", "open", "close", "high", "low", "volume", "amount"]
+    required = list(COLUMN_MAP.values())
     missing = [c for c in required if c not in df.columns]
     if missing:
         raise ValueError(f"{code}: missing columns {missing}")
-    df["date"] = pd.to_datetime(df["date"])
-    df = df.sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
-    df = df[(df["date"] >= pd.Timestamp(SAMPLE_START)) & (df["date"] <= pd.Timestamp(SAMPLE_END))]
-    df = df[["date", "open", "close", "high", "low", "volume", "amount",
-             "amplitude", "pct_chg", "change", "turnover"]]
+    df = df[required].copy()
+    df["date"] = pd.to_datetime(df["date"], errors="raise")
+    if df.date.isna().any():
+        raise ValueError(f"{code}: missing date")
+    raw_rows, duplicates = len(df), int(df.date.duplicated().sum())
+    df = df[df.date.between(SAMPLE_START, SAMPLE_END)].drop_duplicates()
+    if df.empty or df.date.duplicated().any():
+        raise ValueError(f"{code}: empty sample or conflicting records for the same date")
+    df["close"] = pd.to_numeric(df.close, errors="raise")
+    if not np.isfinite(df.close).all() or (df.close <= 0).any():
+        raise ValueError(f"{code}: missing, non-finite or nonpositive close")
+    for field in ["open", "high", "low"]:
+        df[field] = pd.to_numeric(df[field], errors="raise")
+    if (not np.isfinite(df[["open", "high", "low"]]).all().all() or (df.low <= 0).any()
+            or (df.high < np.maximum(df.open, df.close)).any()
+            or (df.low > np.minimum(df.open, df.close)).any()):
+        raise ValueError(f"{code}: invalid OHLC range")
+    df = df.sort_values("date").reset_index(drop=True)
 
     qc = {
         "code": code,
+        "raw_rows": raw_rows,
+        "raw_duplicate_dates": duplicates,
         "rows": int(len(df)),
         "start": str(df["date"].min().date()),
         "end": str(df["date"].max().date()),
@@ -95,60 +101,86 @@ def clean_one(df: pd.DataFrame, code: str) -> tuple[pd.DataFrame, dict]:
     return df, qc
 
 
-def main() -> None:
-    all_frames: dict[str, pd.DataFrame] = {}
-    qc_rows: list[dict] = []
+def digest(payload):
+    # Git may check out text files with CRLF on Windows.
+    return hashlib.sha256(payload.replace(b"\r\n", b"\n")).hexdigest()
 
-    for code, meta in INDICES.items():
-        print(f"[download] {code} {meta['name_en']}")
-        raw = fetch_one(code)
-        clean, qc = clean_one(raw, code)
-        clean.to_csv(DATA_RAW / f"{code}.csv", index=False, encoding="utf-8-sig")
-        all_frames[code] = clean
-        qc_rows.append(qc)
-        print(f"           rows={qc['rows']} {qc['start']} -> {qc['end']}")
 
-    # Align on the intersection of trading dates.  Index calendars are nearly
-    # identical; any date not common to all four is dropped and counted.
-    closes = pd.DataFrame({code: df.set_index("date")["close"] for code, df in all_frames.items()})
-    n_union = len(closes)
-    closes = closes.dropna(how="any").sort_index()
-    n_common = len(closes)
+def snapshot(cached):
+    if cached:
+        manifest = DATA_RAW / "manifest.json"
+        if not manifest.exists():
+            raise ValueError("Missing raw manifest. Restore it or run run_all.py --redownload")
+        source = json.loads(manifest.read_text(encoding="utf-8"))
+        start, end = source["sample_requested"]
+        if SAMPLE_START < start or SAMPLE_END > end:
+            raise ValueError("Requested dates exceed snapshot range. Run run_all.py --redownload")
+        files = {c: (DATA_RAW / f"{c}.csv").read_bytes() for c in INDICES}
+        for c, payload in files.items():
+            if digest(payload) != source["sha256"].get(c):
+                raise ValueError(f"{c}: raw checksum mismatch. Restore CSV or run run_all.py --redownload")
+        return files, source
 
-    prices = closes.reset_index().rename(columns={"index": "date"})
-    prices.to_csv(DATA_PROCESSED / "prices_wide.csv", index=False, encoding="utf-8-sig")
-
-    returns = RET_SCALE * np.log(prices.set_index("date")).diff()
-    returns = returns.dropna(how="any")
-    returns.index.name = "date"
-    returns.to_csv(DATA_PROCESSED / "returns_wide.csv", encoding="utf-8-sig")
-
-    metadata = {
+    import akshare as ak
+    files = {c: fetch_one(c).to_csv(index=False).encode("utf-8-sig") for c in INDICES}
+    now = datetime.now().astimezone()
+    source = {
         "source": "AKShare index_zh_a_hist (Eastmoney daily index quotes)",
-        "akshare_version": __import__("akshare").__version__,
+        "akshare_version": ak.__version__,
         "api_call": "ak.index_zh_a_hist(symbol=code, period='daily', "
                     f"start_date='{SAMPLE_START.replace('-', '')}', "
                     f"end_date='{SAMPLE_END.replace('-', '')}')",
         "source_endpoint": "https://push2his.eastmoney.com/api/qt/stock/kline/get",
         "source_doc": "https://akshare.akfamily.xyz/data/index/index.html",
-        "download_date": DOWNLOAD_DATE,
-        "download_timestamp": datetime.now().isoformat(timespec="seconds"),
+        "download_date": now.date().isoformat(),
+        "download_timestamp": now.isoformat(timespec="seconds"),
         "sample_requested": [SAMPLE_START, SAMPLE_END],
+        "format": "AKShare DataFrame before cleaning",
+        "sha256": {c: digest(payload) for c, payload in files.items()},
+    }
+    return files, source
+
+
+def process(cached):
+    files, source = snapshot(cached)
+    all_frames, qc_rows = {}, []
+    for code, payload in files.items():
+        clean, qc = clean_one(pd.read_csv(BytesIO(payload)), code)
+        all_frames[code] = clean.set_index("date").close
+        qc_rows.append(qc)
+        print(f"[clean] {code} rows={qc['rows']} {qc['start']} -> {qc['end']}")
+
+    prices = pd.DataFrame(all_frames).sort_index()
+    if len(prices) < 2 or prices.isna().any().any():
+        raise ValueError("Insufficient or mismatched trading dates across indices")
+    returns = RET_SCALE * np.log(prices).diff().iloc[1:]
+    if not cached:
+        for code, payload in files.items():
+            (DATA_RAW / f"{code}.csv").write_bytes(payload)
+        (DATA_RAW / "manifest.json").write_text(json.dumps(source, indent=2) + "\n", encoding="utf-8")
+
+    prices.to_csv(DATA_PROCESSED / "prices_wide.csv", encoding="utf-8-sig")
+    returns.to_csv(DATA_PROCESSED / "returns_wide.csv", encoding="utf-8-sig")
+    metadata = {
+        **source,
+        "sample_processed": [SAMPLE_START, SAMPLE_END],
         "fields_raw_cn": list(COLUMN_MAP.keys()),
-        "fields_used": ["date", "close"],
+        "fields_used": ["date", "close", "open", "high", "low"],
         "adjustment": "none - fqt=0; index closing level (not a dividend-adjusted stock price)",
-        "return_formula": "r_t = 100 * (ln(P_t) - ln(P_{t-1}))",
-        "alignment": "inner join on trading dates common to all four indices",
-        "n_union_dates": int(n_union),
-        "n_common_dates": int(n_common),
+        "return_formula": f"r_t = {RET_SCALE:g} * (ln(P_t) - ln(P_{{t-1}}))",
+        "alignment": "require identical trading dates across all indices",
+        "n_union_dates": len(prices),
+        "n_common_dates": len(prices),
         "n_returns": int(len(returns)),
         "quality_checks": qc_rows,
     }
     with open(DATA_PROCESSED / "metadata.json", "w", encoding="utf-8") as fh:
         json.dump(metadata, fh, ensure_ascii=False, indent=2)
 
-    print(f"[done] prices {prices.shape}, returns {returns.shape}, common dates {n_common}/{n_union}")
+    print(f"[done] prices {prices.shape}, returns {returns.shape}")
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cached", action="store_true")
+    process(parser.parse_args().cached)

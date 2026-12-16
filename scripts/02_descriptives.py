@@ -12,7 +12,6 @@ outputs/figures/fig03_acf_pacf_<code>.png
 from __future__ import annotations
 
 import sys
-import warnings
 from pathlib import Path
 
 import numpy as np
@@ -23,11 +22,11 @@ from statsmodels.tsa.stattools import adfuller
 from statsmodels.graphics.tsaplots import plot_acf, plot_pacf
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from src.config import DATA_PROCESSED, OUT_FIGURES, OUT_TABLES  # noqa: E402
+from src.tables import markdown as md  # noqa: E402
+from src.config import DATA_PROCESSED, OUT_FIGURES, OUT_TABLES, TRAIN_FRAC  # noqa: E402
 from src.plots import COLORS, label, panel_series, save, style  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 
-warnings.filterwarnings("ignore")
 
 
 def stars(p: float) -> str:
@@ -60,8 +59,7 @@ def adf_table(prices: pd.DataFrame, ret: pd.DataFrame) -> pd.DataFrame:
     rows = []
     for code in prices.columns:
         for series_name, series in (("price", prices[code]), ("return", ret[code])):
-            regs = ("c", "ct") if series_name == "price" else ("c", "ct")
-            for reg in regs:
+            for reg in ("c", "ct"):
                 x = series.dropna().astype(float).values
                 nobs = len(x)
                 maxlag = int(np.floor(12 * (nobs / 100.0) ** 0.25))
@@ -130,18 +128,23 @@ def main() -> None:
 
     desc = descriptives(ret)
     desc.to_csv(OUT_TABLES / "table01_descriptives.csv", encoding="utf-8-sig")
-    (OUT_TABLES / "table01_descriptives.md").write_text(desc.round(4).to_markdown(), encoding="utf-8")
+    (OUT_TABLES / "table01_descriptives.md").write_text(md(desc.reset_index()), encoding="utf-8")
 
-    adf = adf_table(prices, ret)
+    split = int(TRAIN_FRAC * len(ret))
+    if not prices.index[1:].equals(ret.index):
+        raise ValueError("Price and return dates do not match")
+    adf = pd.concat([adf_table(prices.iloc[:n+1], ret.iloc[:n]).assign(sample=name)
+                     for name, n in [("train", split), ("full", len(ret))]], ignore_index=True)
     adf.to_csv(OUT_TABLES / "table02_adf.csv", index=False, encoding="utf-8-sig")
-    (OUT_TABLES / "table02_adf.md").write_text(adf.round(4).to_markdown(index=False), encoding="utf-8")
+    (OUT_TABLES / "table02_adf.md").write_text(md(adf), encoding="utf-8")
 
-    dep = serial_dependence(ret)
+    dep = pd.concat([serial_dependence(ret.iloc[:n]).assign(sample=name)
+                     for name, n in [("train", split), ("full", len(ret))]])
     dep.to_csv(OUT_TABLES / "table03_serial_dependence.csv", encoding="utf-8-sig")
-    (OUT_TABLES / "table03_serial_dependence.md").write_text(dep.round(4).to_markdown(), encoding="utf-8")
+    (OUT_TABLES / "table03_serial_dependence.md").write_text(md(dep.reset_index()), encoding="utf-8")
 
-    panel_series(prices, OUT_FIGURES / "fig01_prices.png", "Index level (points)", "A-share broad indices: daily close, 2015-2024")
-    panel_series(ret, OUT_FIGURES / "fig02_returns.png", "Log return (%)", "Daily log returns, 2015-2024")
+    panel_series(prices, OUT_FIGURES / "fig01_prices.png", "Index level (points)", "A-share broad indices: daily close")
+    panel_series(ret, OUT_FIGURES / "fig02_returns.png", "Log return (%)", "Daily log returns")
     acf_figures(ret)
 
     print(desc.round(4).to_string())
