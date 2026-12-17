@@ -21,7 +21,7 @@ python -m pip install -r requirements.txt
 ### 九页英文报告的补充分析（8 页正文 + 1 页附录）
 
 安装上述依赖后，在仓库根目录运行 `python report/run.py`。脚本离线读取仓库中的
-行情快照、ARMA 参数和一步预测，向 `outputs/report/` 写入 16 份 CSV 和图 5、图 6。
+行情快照、ARMA 参数和一步预测，向 `outputs/report/` 写入 20 份 CSV 和图 5、图 6。
 该目录可重新生成。若需从行情重新拟合，先运行 `python run_all.py`。
 详见[报告表格与代码对照](report/README.md)。
 

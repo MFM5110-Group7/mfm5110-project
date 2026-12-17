@@ -10,13 +10,15 @@ from src.config import OUT_FORECASTS, SEED
 from src.evaluation import BLOCKS, HAC_LAG
 from src.evaluation import MCS_REPS as REPS
 
+from . import diagnostics
 from .comparisons import DAYS, OUT, TARGET, TEST_DAYS, N, names, performance
 
 models = ["Historical", "Rolling22", "EWMA", "GARCH", "GJR-GARCH", "EGARCH", "Joint-t"]
 keys = ["date", "market"]
 
 
-def read(name, directory=OUT):
+def read(name, directory=None):
+    directory = directory or OUT
     return pd.read_csv(directory / (name + ".csv"), dtype={"index": str}, parse_dates=["date"])
 
 
@@ -124,15 +126,23 @@ def strategies(v, r):
         }
         for rule, weights in rules.items():
             exposure, vol, cagr, *_ = performance(ret, weights)
-            out.append([name, rule, 100 * exposure, vol, cagr])
-    df = pd.DataFrame(out, columns=["market", "rule", "weight_pct", "vol_pct", "CAGR_pct"])
+            gross = 100 * ((1 + ret * weights).prod() ** (DAYS / len(ret)) - 1)
+            out.append([name, rule, 100 * exposure, vol, cagr, gross])
+    df = pd.DataFrame(
+        out, columns=["market", "rule", "weight_pct", "vol_pct", "CAGR_pct", "gross_CAGR_pct"]
+    )
     mean = df.groupby("rule", as_index=False).mean(numeric_only=True)
     mean["market"] = "Mean"
     return pd.concat([df, mean], ignore_index=True)
 
 
-def main(r, arma):
+def main(r, arma, garch):
     v = load(r, arma)
+    diagnostics.volatility_scores(v, models).to_csv(OUT / "volatility_proxies.csv", index=False)
+    diagnostics.variance_scores(v, models).to_csv(OUT / "variance_proxies.csv", index=False)
+    diagnostics.market_effects(v).to_csv(OUT / "market_effects.csv", index=False)
+    diagnostics.calibration_tests(arma, garch).to_csv(OUT / "calibration.csv", index=False)
+    diagnostics.clark_west(arma).to_csv(OUT / "clark_west.csv", index=False)
     errors = v[models].sub(v.absolute, axis=0)
     errors.index = v.date
     scores = periodic(errors)

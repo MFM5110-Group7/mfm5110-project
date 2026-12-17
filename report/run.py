@@ -14,7 +14,7 @@ def main():
     returns, arma, garch = comparisons.inputs()
     comparisons.main(returns, garch)
     sensitivity.run(returns, arma, garch)
-    evidence.main(returns, arma)
+    evidence.main(returns, arma, garch)
 
     from report import plots
 

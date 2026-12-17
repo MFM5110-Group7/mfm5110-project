@@ -147,18 +147,3 @@ def run(ret, arma, garch):
     if len(panel) != TEST_DAYS * len(names) or panel.isna().any().any():
         raise ValueError("Incomplete volatility proxy panel")
     panel.to_csv(OUT / "proxy_paths.csv", index=False)
-    results, tests = [], []
-    for proxy in ["absolute", "scaled", "RS", "Parkinson"]:
-        for method in ["historical", *FAMILIES]:
-            loss = panel[proxy] - panel[method]
-            results.append([proxy, method, *scores(loss)])
-            if method != "historical":
-                delta = loss**2 - (panel[proxy] - panel.historical) ** 2
-                tests.append([proxy, method, *dm(delta.groupby(panel.date).mean().to_numpy())])
-    results = pd.DataFrame(results, columns=["proxy", "method", "MAE", "RMSE"])
-    tests = pd.DataFrame(tests, columns=["proxy", "method", "DM", "p"])
-    tests["Holm_p"] = multipletests(tests.p, method="holm")[1]
-    out = results.merge(tests, how="left", on=["proxy", "method"], validate="1:1")
-    out.to_csv(OUT / "volatility_proxies.csv", index=False)
-    for frame in [err, pool, out]:
-        print(frame.round(6).to_string(index=False))
